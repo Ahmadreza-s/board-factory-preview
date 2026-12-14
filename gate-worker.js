@@ -1,4 +1,4 @@
-const deployment = {"salt":"qkz0jhR45GU9k/wkPlZLRg==","iterations":600000,"release":"47abaa77b31016e131895e09"};
+const deployment = {"salt":"/7A0epH9x5csK8MxjlPyLA==","iterations":600000,"release":"9780002c5cc99aa2ab5879dd"};
 /* global deployment */
 const base = new URL(self.registration.scope);
 const encoder = new TextEncoder();
