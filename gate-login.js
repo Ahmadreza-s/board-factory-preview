@@ -5,15 +5,23 @@ const submit = form.querySelector('button');
 const feedback = document.querySelector('#feedback');
 const base = document.body.dataset.base;
 let worker;
-
 async function prepare() {
-  if (!navigator.serviceWorker || !globalThis.isSecureContext)
-    throw Error('Open the secure HTTPS preview in a browser with service worker support.');
-  await navigator.serviceWorker.register(base + 'gate-worker.js', { scope: base });
-  worker = (await navigator.serviceWorker.ready).active;
+  if (
+    !navigator.serviceWorker ||
+    !isSecureContext ||
+    !globalThis.crypto?.subtle ||
+    !globalThis.DecompressionStream
+  )
+    throw Error('Open this HTTPS preview in a current browser with secure storage support.');
+  const registration = await navigator.serviceWorker.register(base + 'gate-worker.js', {
+    scope: base,
+    updateViaCache: 'none',
+  });
+  await navigator.serviceWorker.ready;
+  worker = registration.active;
+  if (!worker) throw Error('The preview is updating. Reload to sign in.');
   submit.disabled = false;
 }
-
 form.addEventListener('submit', async (event) => {
   event.preventDefault();
   if (!worker || submit.disabled) return;
@@ -23,9 +31,13 @@ form.addEventListener('submit', async (event) => {
   let timeout;
   try {
     const result = await new Promise((resolve, reject) => {
-      timeout = setTimeout(() => reject(Error('Unlock timed out. Try again.')), 12000);
+      timeout = setTimeout(() => reject(Error('Sign-in timed out. Please try again.')), 20000);
       channel.port1.onmessage = ({ data }) => resolve(data);
-      worker.postMessage({ username: username.value, password: password.value }, [channel.port2]);
+      worker.postMessage(
+        { type: 'protected-pages:unlock', username: username.value, password: password.value },
+        [channel.port2],
+      );
+      password.value = '';
     });
     if (!result?.ticket) throw Error(result?.error || 'Check your username and password.');
     const target = new URL(location.href);
@@ -34,15 +46,14 @@ form.addEventListener('submit', async (event) => {
     location.replace(target);
   } catch (reason) {
     feedback.textContent = reason.message;
-    password.value = '';
     password.focus();
     submit.disabled = false;
   } finally {
+    password.value = '';
     clearTimeout(timeout);
     channel.port1.close();
   }
 });
-
 prepare().catch((reason) => {
   feedback.textContent = reason.message || 'The preview could not initialize.';
 });
