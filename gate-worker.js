@@ -1,10 +1,141 @@
-const deployment = {"salt":"iZwopK2sSmpwGl28XwkWew==","iterations":600000,"release":"4f3b50392821792e0af7f9d09858325a"};
-/* global deployment */
+const deployment = {"salt":"e2X+fa4nIkATyXVCHO5CfQ==","iterations":600000,"release":"6785b9008dc109cddca2a12fb6617802"};
+function createExportPolicy() {
+  const ids = ['design', 'simulate', 'schematic', 'boq-bom', 'test-debug'];
+  const identifier = /^[A-Za-z0-9_.:-]{1,128}$/;
+  const digest = /^[a-f0-9]{64}$/;
+  function require(condition, message) {
+    if (!condition) throw Error(message);
+  }
+  function text(value, maximum) {
+    return (
+      typeof value === 'string' &&
+      value.trim() === value &&
+      value.length > 0 &&
+      value.length <= maximum &&
+      ![...value].some(
+        (character) => character.charCodeAt(0) < 32 || character.charCodeAt(0) === 127,
+      )
+    );
+  }
+  function file(value) {
+    return (
+      text(value, 512) &&
+      !/[\\?#]/.test(value) &&
+      !value.startsWith('/') &&
+      value.split('/').every((part) => part && part !== '.' && part !== '..')
+    );
+  }
+  function size(value, maximum) {
+    return Number.isSafeInteger(value) && value >= 22 && value <= maximum;
+  }
+  function candidate(value) {
+    require(value && typeof value === 'object', 'The preview export candidate is invalid.');
+    for (const key of ['project_id', 'run_id', 'design_revision', 'attempt_id', 'artifact_id'])
+      require(typeof value[key] === 'string' &&
+        identifier.test(value[key]) &&
+        !['.', '..'].includes(value[key]), 'The preview export identity is invalid.');
+    require((value.engineering_approved === undefined || value.engineering_approved === false) &&
+      (value.physical_testing === undefined ||
+        value.physical_testing ===
+          'pending'), 'Preview consent cannot assert engineering approval or completed physical testing.');
+    require(Number.isSafeInteger(value.project_version) &&
+      value.project_version > 0, 'The preview project revision is invalid.');
+    require(digest.test(value.input_hash) &&
+      digest.test(value.sha256) &&
+      size(value.bytes, 32 * 1024 * 1024), 'The source review artifact binding is invalid.');
+    require(Array.isArray(value.downloads) &&
+      value.downloads.length ===
+        ids.length, 'A preview candidate must contain all five checked deliveries.');
+    const seen = new Set();
+    const downloads = value.downloads
+      .map((item) => {
+        require(item &&
+          ids.includes(item.id) &&
+          !seen.has(item.id), 'Preview delivery roles are invalid or duplicated.');
+        seen.add(item.id);
+        require(text(item.label, 200) &&
+          text(item.detail, 4000) &&
+          ['available', 'partial'].includes(
+            item.status,
+          ), 'Preview delivery descriptions are invalid.');
+        require(file(item.file) &&
+          item.path ===
+            '/api/lab/runs/' +
+              encodeURIComponent(value.run_id) +
+              '/preview-deliverables/' +
+              item.id, 'A preview delivery path does not match its run.');
+        require(typeof item.filename === 'string' &&
+          /^[A-Za-z0-9][A-Za-z0-9_. -]{0,150}\.zip$/.test(
+            item.filename,
+          ), 'A preview delivery filename is invalid.');
+        require(size(item.bytes, 64 * 1024 * 1024) &&
+          digest.test(item.sha256), 'A preview ZIP content binding is invalid.');
+        return {
+          id: item.id,
+          label: item.label,
+          status: item.status,
+          detail: item.detail,
+          path: item.path,
+          file: item.file,
+          filename: item.filename,
+          bytes: item.bytes,
+          sha256: item.sha256,
+        };
+      })
+      .sort((a, b) => ids.indexOf(a.id) - ids.indexOf(b.id));
+    return {
+      project_id: value.project_id,
+      project_version: value.project_version,
+      run_id: value.run_id,
+      design_revision: value.design_revision,
+      input_hash: value.input_hash,
+      attempt_id: value.attempt_id,
+      artifact_id: value.artifact_id,
+      sha256: value.sha256,
+      bytes: value.bytes,
+      downloads,
+      engineering_approved: false,
+      physical_testing: 'pending',
+    };
+  }
+  function canonical(value) {
+    if (Array.isArray(value)) return '[' + value.map(canonical).join(',') + ']';
+    if (value && typeof value === 'object')
+      return (
+        '{' +
+        Object.keys(value)
+          .sort()
+          .map((key) => JSON.stringify(key) + ':' + canonical(value[key]))
+          .join(',') +
+        '}'
+      );
+    return JSON.stringify(value);
+  }
+  function reviewer(value) {
+    const name = typeof value === 'string' ? value.trim() : '';
+    require(text(name, 120) &&
+      name.length >= 2, 'Enter the name of the reviewer (2–120 characters).');
+    return name;
+  }
+  function matches(value, request, fingerprint) {
+    return (
+      request.consent === true &&
+      request.run_id === value.run_id &&
+      request.input_hash === value.input_hash &&
+      request.artifact_id === value.artifact_id &&
+      request.sha256 === value.sha256 &&
+      request.candidate_sha256 === fingerprint
+    );
+  }
+  return { candidate, canonical, reviewer, matches };
+}
+/* global deployment, createExportPolicy */
 const base = new URL(self.registration.scope);
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 const tickets = new Map();
 const sessions = new Map();
+const exportPolicy = createExportPolicy();
 const proofName = '__protected_login_check__';
 const routesName = '__protected_routes__.json';
 const mediaTypes = {
@@ -61,6 +192,121 @@ function routeKey(path, search) {
   ).toString();
   return '/' + path + (query ? '?' + query : '');
 }
+async function sha256(bytes) {
+  return Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', bytes)), (byte) =>
+    byte.toString(16).padStart(2, '0'),
+  ).join('');
+}
+function exportReceipt(session, entry) {
+  const receipt = session.consents.get(entry.candidate.run_id);
+  if (!receipt) return null;
+  if (
+    receipt.release !== deployment.release ||
+    !exportPolicy.matches(entry.candidate, { ...receipt, consent: true }, entry.fingerprint)
+  ) {
+    session.consents.delete(entry.candidate.run_id);
+    return null;
+  }
+  return receipt;
+}
+function exportMessage(event, session) {
+  const port = event.ports[0];
+  const request = event.data;
+  const fail = (status, error) => port.postMessage({ status, error });
+  if (!session) {
+    fail(401, 'Sign in before reviewing a preview export.');
+    return;
+  }
+  const entry = session.candidates.get(request.run_id);
+  if (!entry) {
+    if (request.type === 'protected-pages:export-status') {
+      port.postMessage({
+        type: request.type,
+        candidate: null,
+        candidate_sha256: null,
+        receipt: null,
+      });
+      return;
+    }
+    fail(404, 'No checked preview export candidate is staged for this run.');
+    return;
+  }
+  prune(session.challenges);
+  const { candidate, fingerprint } = entry;
+  if (request.type === 'protected-pages:export-status') {
+    port.postMessage({
+      type: request.type,
+      candidate,
+      candidate_sha256: fingerprint,
+      receipt: exportReceipt(session, entry),
+    });
+    return;
+  }
+  if (request.type === 'protected-pages:export-challenge') {
+    const challenge = crypto.randomUUID();
+    const expires = Date.now() + 2 * 60 * 1000;
+    session.challenges.set(challenge, {
+      source: event.source.id,
+      run_id: candidate.run_id,
+      fingerprint,
+      expires,
+    });
+    port.postMessage({
+      type: request.type,
+      challenge,
+      expires_at: new Date(expires).toISOString(),
+      candidate,
+      candidate_sha256: fingerprint,
+    });
+    return;
+  }
+  if (request.type !== 'protected-pages:export-consent') return;
+  const challenge = session.challenges.get(request.challenge);
+  if (!challenge) {
+    fail(409, 'This review expired or was already used. Open the export review again.');
+    return;
+  }
+  if (challenge.source !== event.source.id) {
+    fail(403, 'This export review belongs to another page. Open a new review in this tab.');
+    return;
+  }
+  if (request.consent !== true) {
+    fail(422, 'Explicit consent is required for these exact preview files.');
+    return;
+  }
+  if (
+    challenge.run_id !== candidate.run_id ||
+    challenge.fingerprint !== fingerprint ||
+    !exportPolicy.matches(candidate, request, fingerprint)
+  ) {
+    fail(409, 'The displayed run or ZIP content changed. Review the current exact files again.');
+    return;
+  }
+  let reviewer;
+  try {
+    reviewer = exportPolicy.reviewer(request.reviewer);
+  } catch (reason) {
+    fail(422, reason.message);
+    return;
+  }
+  session.challenges.delete(request.challenge);
+  const receipt = {
+    scope: 'preview-session',
+    review_id: crypto.randomUUID(),
+    reviewer,
+    approved_at: new Date().toISOString(),
+    run_id: candidate.run_id,
+    input_hash: candidate.input_hash,
+    artifact_id: candidate.artifact_id,
+    sha256: candidate.sha256,
+    candidate_sha256: fingerprint,
+    release: deployment.release,
+    engineering_approved: false,
+    physical_testing: 'pending',
+  };
+  session.consents.set(candidate.run_id, receipt);
+  port.postMessage({ type: request.type, receipt });
+}
 async function load(key, filename) {
   const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', encoder.encode(filename)));
   const id = Array.from(digest, (byte) => byte.toString(16).padStart(2, '0')).join('');
@@ -86,11 +332,53 @@ async function load(key, filename) {
     ).arrayBuffer(),
   );
 }
+async function loadForSession(session, filename) {
+  const guarded = session.guardedFiles.get(filename);
+  if (guarded && !exportReceipt(session, guarded.entry))
+    return {
+      error: jsonError(
+        'Review and explicitly consent to these exact native ZIP files in this preview session before downloading.',
+        403,
+      ),
+    };
+  let content;
+  try {
+    content = await load(session.key, filename);
+  } catch (reason) {
+    if (guarded) session.consents.delete(guarded.entry.candidate.run_id);
+    throw reason;
+  }
+  if (
+    guarded &&
+    (!content ||
+      content.byteLength !== guarded.download.bytes ||
+      (await sha256(content)) !== guarded.download.sha256)
+  ) {
+    session.consents.delete(guarded.entry.candidate.run_id);
+    return {
+      error: jsonError(
+        'The staged native ZIP changed. Consent was cleared; capture and review the exact files again.',
+        409,
+      ),
+    };
+  }
+  return { content, guarded };
+}
 async function handleMessage(event) {
   const port = event.ports[0];
   if (!port || !validSource(event.source)) return;
   prune(sessions);
   prune(tickets);
+  if (
+    [
+      'protected-pages:export-status',
+      'protected-pages:export-challenge',
+      'protected-pages:export-consent',
+    ].includes(event.data?.type)
+  ) {
+    exportMessage(event, sessions.get(event.source.id));
+    return;
+  }
   if (event.data?.type === 'protected-pages:status') {
     port.postMessage({
       type: 'protected-pages:status',
@@ -143,8 +431,22 @@ async function handleMessage(event) {
       throw Error('Verification unavailable.');
     const manifest = JSON.parse(decoder.decode(await load(key, routesName)));
     const routes = new Map(manifest.routes.map((route) => [route.path, route]));
+    const candidates = new Map();
+    const guardedFiles = new Map();
+    for (const raw of manifest.export_candidates ?? []) {
+      const candidate = exportPolicy.candidate(raw);
+      const fingerprint = await sha256(encoder.encode(exportPolicy.canonical(candidate)));
+      if (fingerprint !== raw.candidate_sha256 || candidates.has(candidate.run_id))
+        throw Error('Preview export metadata changed.');
+      const entry = { candidate, fingerprint };
+      candidates.set(candidate.run_id, entry);
+      for (const download of candidate.downloads) {
+        if (guardedFiles.has(download.file)) throw Error('Preview export files are ambiguous.');
+        guardedFiles.set(download.file, { entry, download });
+      }
+    }
     const ticket = crypto.randomUUID();
-    tickets.set(ticket, { key, routes, expires: Date.now() + 15000 });
+    tickets.set(ticket, { key, routes, candidates, guardedFiles, expires: Date.now() + 15000 });
     port.postMessage({ ticket });
   } catch (reason) {
     port.postMessage({
@@ -213,6 +515,10 @@ async function protectedResponse(event, url, encoded, path) {
       session = {
         key: ticket.key,
         routes: ticket.routes,
+        candidates: ticket.candidates,
+        guardedFiles: ticket.guardedFiles,
+        challenges: new Map(),
+        consents: new Map(),
         expires: Date.now() + 4 * 60 * 60 * 1000,
       };
     }
@@ -234,21 +540,33 @@ async function protectedResponse(event, url, encoded, path) {
     if (api && !alias)
       return jsonError('This response is not included in the frozen preview.', 404);
     let filename = alias?.file ?? (path.endsWith('/') || path === '' ? path + 'index.html' : path);
-    let content = await load(session.key, filename);
+    let opened = await loadForSession(session, filename);
+    if (opened.error) return opened.error;
     let status = alias?.status ?? 200;
-    if (content === null && navigating && !filename.includes('.')) {
+    if (opened.content === null && navigating && !filename.includes('.')) {
       filename += '/index.html';
-      content = await load(session.key, filename);
+      opened = await loadForSession(session, filename);
+      if (opened.error) return opened.error;
     }
-    if (content === null && navigating) {
+    if (opened.content === null && navigating) {
       filename = '404.html';
-      content = await load(session.key, filename);
+      opened = await loadForSession(session, filename);
+      if (opened.error) return opened.error;
       status = 404;
     }
-    if (content === null) return jsonError('File not found.', 404);
-    return bytesResponse(event.request, content, status, {
+    if (opened.content === null) return jsonError('File not found.', 404);
+    return bytesResponse(event.request, opened.content, status, {
       'content-type': mediaTypes[filename.split('.').at(-1)] || 'application/octet-stream',
       ...(alias?.headers ?? {}),
+      ...(opened.guarded
+        ? {
+            'content-type': 'application/zip',
+            etag: '"' + opened.guarded.download.sha256 + '"',
+            'content-disposition':
+              'attachment; filename="' + opened.guarded.download.filename + '"',
+            'x-preview-export-scope': 'preview-session',
+          }
+        : {}),
     });
   } catch {
     return jsonError('Unable to read this preview file. Reload and sign in again.', 503);
