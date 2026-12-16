@@ -1,4 +1,4 @@
-const deployment = {"salt":"0nmXkGBcq3v7ORmtzU56JQ==","iterations":600000,"release":"4dc2805ef464498c6d7f616227535032"};
+const deployment = {"salt":"0nmXkGBcq3v7ORmtzU56JQ==","iterations":600000,"release":"07108ccac35bbb6451e3d7657dc6ce04"};
 function createExportPolicy() {
   const ids = ['design', 'simulate', 'schematic', 'boq-bom', 'test-debug'];
   const identifier = /^[A-Za-z0-9_.:-]{1,128}$/;
