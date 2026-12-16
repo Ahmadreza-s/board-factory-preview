@@ -1,3 +1,33 @@
+function requestWorker(worker, message, timeoutMs = 10000) {
+  const container = navigator.serviceWorker;
+  const requestId = crypto.randomUUID();
+  return new Promise((resolve, reject) => {
+    let timer;
+    function cleanup() {
+      clearTimeout(timer);
+      container.removeEventListener('message', received);
+    }
+    function received(event) {
+      if (event.source !== worker || !event.data || event.data.request_id !== requestId) return;
+      cleanup();
+      if (event.data.error) reject(new Error(String(event.data.error)));
+      else resolve(event.data);
+    }
+    container.addEventListener('message', received);
+    container.startMessages?.();
+    timer = setTimeout(() => {
+      cleanup();
+      reject(new Error('The preview session did not respond. Reset sign-in and try again.'));
+    }, timeoutMs);
+    try {
+      worker.postMessage({ ...message, request_id: requestId });
+    } catch (error) {
+      cleanup();
+      reject(error);
+    }
+  });
+}
+/* global requestWorker */
 (() => {
   const url = new URL(location.href);
   let hidden = false;
@@ -25,14 +55,8 @@
       lock();
       return;
     }
-    const channel = new MessageChannel();
-    let timeout;
     try {
-      const result = await new Promise((resolve, reject) => {
-        timeout = setTimeout(() => reject(Error('Session unavailable.')), 5000);
-        channel.port1.onmessage = ({ data }) => resolve(data);
-        worker.postMessage({ type: 'protected-pages:status' }, [channel.port2]);
-      });
+      const result = await requestWorker(worker, { type: 'protected-pages:status' }, 5000);
       if (!result?.unlocked) lock();
       else if (hidden) {
         document.documentElement.style.visibility = previousVisibility;
@@ -40,9 +64,6 @@
       }
     } catch {
       lock();
-    } finally {
-      clearTimeout(timeout);
-      channel.port1.close();
     }
   }
   // A restored page must not display a previous decrypted session after sign-out.

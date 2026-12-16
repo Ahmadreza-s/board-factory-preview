@@ -1,4 +1,4 @@
-const deployment = {"salt":"e2X+fa4nIkATyXVCHO5CfQ==","iterations":600000,"release":"6785b9008dc109cddca2a12fb6617802"};
+const deployment = {"salt":"BqgB1b/mQ4bpYGRpbIcuEw==","iterations":600000,"release":"7892b59d799e44ab195bae8bb3408812"};
 function createExportPolicy() {
   const ids = ['design', 'simulate', 'schematic', 'boq-bom', 'test-debug'];
   const identifier = /^[A-Za-z0-9_.:-]{1,128}$/;
@@ -209,8 +209,7 @@ function exportReceipt(session, entry) {
   }
   return receipt;
 }
-function exportMessage(event, session) {
-  const port = event.ports[0];
+function exportMessage(event, session, port) {
   const request = event.data;
   const fail = (status, error) => port.postMessage({ status, error });
   if (!session) {
@@ -365,8 +364,20 @@ async function loadForSession(session, filename) {
   return { content, guarded };
 }
 async function handleMessage(event) {
-  const port = event.ports[0];
-  if (!port || !validSource(event.source)) return;
+  const requestId = event.data?.request_id;
+  const port =
+    event.ports?.[0] ??
+    (typeof requestId === 'string' && /^[a-f0-9-]{36}$/.test(requestId) && event.source?.postMessage
+      ? { postMessage: (value) => event.source.postMessage({ ...value, request_id: requestId }) }
+      : null);
+  if (!port) return;
+  if (!validSource(event.source)) {
+    port.postMessage({
+      status: 403,
+      error: 'The browser could not verify this preview page. Reset sign-in and try again.',
+    });
+    return;
+  }
   prune(sessions);
   prune(tickets);
   if (
@@ -376,7 +387,7 @@ async function handleMessage(event) {
       'protected-pages:export-consent',
     ].includes(event.data?.type)
   ) {
-    exportMessage(event, sessions.get(event.source.id));
+    exportMessage(event, sessions.get(event.source.id), port);
     return;
   }
   if (event.data?.type === 'protected-pages:status') {
